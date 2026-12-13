@@ -40,6 +40,44 @@ function Get-VbsCapabilityEvidence {
 function Test-VbsNoEventsError($Record) {
     return ($Record.FullyQualifiedErrorId -like 'NoMatchingEventsFound*')
 }
+function Get-VbsProviderState {
+    param([string]$Provider, [int]$ObservedEvents)
+    if ($Provider -eq 'Unverified' -and $ObservedEvents -gt 0) { return 'ObservedInLog' }
+    return $Provider
+}
+function Get-VbsEventPayload {
+    param([xml]$Xml)
+    $known = @('ProcessName','ProcessTree','ProcessTreeEnhanced','CallStack')
+    $fields = @{}
+    $warning = $null
+    $nodes = $Xml.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data']")
+    foreach ($node in $nodes) {
+        $key = $node.GetAttribute('Name')
+        if ($key -in $known) { $fields[$key] = $node.InnerText }
+    }
+    foreach ($node in $nodes) {
+        if ($node.GetAttribute('Name')) { continue }
+        $value = $node.InnerText
+        # Unnamed Data elements can contain labelled text: Key = "Value".
+        $separator = $value.IndexOf('=')
+        if ($separator -ge 0) {
+            $key = $value.Substring(0,$separator).Trim()
+            if ($key -in $known) {
+                $parsed = $value.Substring($separator+1).Trim()
+                if ($parsed.Length -ge 2 -and $parsed.StartsWith('"') -and $parsed.EndsWith('"')) {
+                    $parsed = $parsed.Substring(1,$parsed.Length-2)
+                }
+                if (-not $fields.ContainsKey($key)) { $fields[$key] = $parsed }
+                continue
+            }
+        }
+        if (-not $warning -and -not [string]::IsNullOrWhiteSpace($value)) {
+            $warning = $value
+        }
+    }
+    [pscustomobject]@{ Fields = $fields; WarningText = $warning }
+}
+
 function Get-VbsEventEvidence {
     param([int]$Days, [int]$MaxEvents, [switch]$IncludeSensitiveDetails)
     $start = (Get-Date).AddDays(-$Days)
@@ -70,24 +108,26 @@ function Get-VbsEventEvidence {
         $records = @(Get-WinEvent -LogName Application -FilterXPath $xpath -MaxEvents ($MaxEvents + 1) -ErrorAction Stop)
         $truncated = $records.Count -gt $MaxEvents
         $count = [Math]::Min($MaxEvents, $records.Count)
+        $provider = Get-VbsProviderState -Provider $provider -ObservedEvents $count
         if ($IncludeSensitiveDetails) {
             foreach ($record in ($records | Select-Object -First $MaxEvents)) {
                 $fields = @{}
+                $warning = $null
                 try {
-                    [xml]$xml = $record.ToXml()
-                    foreach ($node in @($xml.Event.EventData.Data)) {
-                        if ($node -is [System.Xml.XmlElement]) {
-                            $key = $node.GetAttribute('Name')
-                            if ($key -in @('ProcessName','ProcessTreeEnhanced','CallStack')) { $fields[$key] = $node.InnerText }
-                        }
-                    }
+                    $payload = Get-VbsEventPayload -Xml ([xml]$record.ToXml())
+                    $fields = $payload.Fields
+                    $warning = $payload.WarningText
                 } catch { }
-                # Local opt-in only: formatted message is a fallback if named data is missing.
+                # Local opt-in only: formatted Message may be empty.
                 $message = $null
-                if ($fields.Count -lt 3) { try { $message = $record.Message } catch {} }
+                if ($fields.Count -lt 4) {
+                    try { $message = $record.Message } catch {}
+                    if ([string]::IsNullOrWhiteSpace($message)) { $message = $warning }
+                }
                 $detail.Add([pscustomobject]@{
                     TimeCreated = $record.TimeCreated; RecordId = $record.RecordId
-                    ProcessName = $fields['ProcessName']; ProcessTreeEnhanced = $fields['ProcessTreeEnhanced']
+                    ProcessName = $fields['ProcessName']; ProcessTree = $fields['ProcessTree']
+                    ProcessTreeEnhanced = $fields['ProcessTreeEnhanced']
                     CallStack = $fields['CallStack']; MessageFallback = $message
                 })
             }
@@ -121,12 +161,12 @@ function Get-VbsUsageStatus {
     param($Events, $Tasks, [int]$FileCandidates=0)
     if ($null -ne $Events.ObservedEvents -and $Events.ObservedEvents -gt 0) { return 'Detected' }
     if ($Tasks.CandidateActions -gt 0 -or $FileCandidates -gt 0) { return 'PotentialDependency' }
-    if ($Events.Query -ne 'OK' -or $Events.Provider -ne 'Registered' -or $Events.History -ne 'WindowAvailable' -or $Events.Truncated -or $Tasks.Coverage -ne 'OK') { return 'Unknown' }
+    if ($Events.Query -ne 'OK' -or $Events.Provider -notin @('Registered','ObservedInLog') -or $Events.History -ne 'WindowAvailable' -or $Events.Truncated -or $Tasks.Coverage -ne 'OK') { return 'Unknown' }
     return 'NotObserved'
 }
 function Get-VbsCoverage {
     param($Events, $Tasks, $Capability)
-    if ($Events.Query -ne 'OK' -or $Events.Provider -ne 'Registered' -or $Events.History -ne 'WindowAvailable' -or $Events.Truncated -or $Tasks.Coverage -ne 'OK' -or $Capability.State -notin @('Installed','NotPresent')) { return 'Limited' }
+    if ($Events.Query -ne 'OK' -or $Events.Provider -notin @('Registered','ObservedInLog') -or $Events.History -ne 'WindowAvailable' -or $Events.Truncated -or $Tasks.Coverage -ne 'OK' -or $Capability.State -notin @('Installed','NotPresent')) { return 'Limited' }
     return 'AvailableWithinScope'
 }
 

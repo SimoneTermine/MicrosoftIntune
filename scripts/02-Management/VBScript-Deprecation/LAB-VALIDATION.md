@@ -18,7 +18,7 @@ Invoke-Pester -Path .\tests\VBScript-Deprecation.Tests.ps1 -CI -Output Detailed
 New-Item -ItemType Directory -Path C:\Temp -Force | Out-Null
 'WScript.Echo "VBScript lab test"' | Set-Content C:\Temp\VBScript-Lab.vbs -Encoding ASCII
 cscript.exe //nologo C:\Temp\VBScript-Lab.vbs
-Get-WinEvent -FilterHashtable @{LogName='Application';ProviderName='VBScriptDeprecationAlert';Id=4096;StartTime=(Get-Date).AddDays(-1)} -ErrorAction Stop
+Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='VBScriptDeprecationAlert'] and EventID=4096 and TimeCreated[timediff(@SystemTime) <= 86400000]]]" -ErrorAction Stop
 .\Get-VBScriptReadiness.ps1 -Days 30 -ScanPath C:\Temp -OutFile C:\Temp\VBScript-readiness.json
 $r=Get-Content C:\Temp\VBScript-readiness.json -Raw | ConvertFrom-Json
 $r | Select-Object UsageStatus,Coverage
@@ -26,6 +26,7 @@ $r.EventEvidence | Select-Object Query,Provider,History,Truncated,ObservedEvents
 $r.FileEvidence | Select-Object CandidateFiles,Coverage,Truncated
 ```
 
+- Se XPath restituisce eventi mentre ListProvider fallisce, attendersi ObservedInLog; senza eventi e con provider non enumerabile, Unverified. Message può essere vuoto: verificare ToXml() e i campi Data, inclusi quelli senza attributo Name. Non pubblicare identificativi o payload reali.
 - Se l'evento non viene scritto, verificare build, provider, stato del registro, throttling e test precedenti; non inventare screenshot né usare eventi sintetici come risultato reale. Confrontare contatori e messaggi con Event Viewer.
 - Eseguire senza ScanPath: FileEvidence.Coverage=NotRequested. Con cartella inesistente: Partial. Con almeno due file candidati e MaxFileMatches=1: Truncated=True. Controllare che i dettagli siano vuoti per default. Con IncludeSensitiveDetails verificare eventuali campi XML; non esportare evidenze reali in pubblico.
 - Con più di un evento effettivo nella finestra, MaxEvents=1 deve indicare Truncated=True. Non cancellare i log per creare casi negativi: usare una VM separata o i mock Pester. Verificare un dispositivo con cronologia troppo breve/provider non verificato e un accesso non elevato; nessun esito dovrebbe implicare readiness.

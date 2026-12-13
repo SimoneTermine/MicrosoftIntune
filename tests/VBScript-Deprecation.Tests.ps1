@@ -6,9 +6,16 @@ BeforeAll {
     $files = @(Get-ChildItem -LiteralPath $base -Filter '*.ps1')
     $tokens = $null; $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($usage,[ref]$tokens,[ref]$errors)
+    if (@($errors).Count -gt 0) { throw ('Detection parser errors: ' + ($errors.Message -join '; ')) }
     foreach ($fn in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst]},$false)) {
         . ([scriptblock]::Create($fn.Extent.Text))
     }
+    $tokens = $null; $errors = $null
+    $inventoryAst = [System.Management.Automation.Language.Parser]::ParseFile($inventory,[ref]$tokens,[ref]$errors)
+    if (@($errors).Count -gt 0) { throw ('Inventory parser errors: ' + ($errors.Message -join '; ')) }
+    $payloadFn = $inventoryAst.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-VbsEventPayload'},$true)
+    if ($null -eq $payloadFn) { throw 'Event payload parser not found.' }
+    . ([scriptblock]::Create($payloadFn.Extent.Text))
 }
 Describe 'VBScript readiness toolkit' {
     It 'parses all five scripts without syntax errors' {
@@ -33,6 +40,34 @@ Describe 'VBScript readiness toolkit' {
     It 'marks candidate task actions separately' { $task.CandidateActions=2; Get-VbsUsageStatus $evt $task | Should -Be 'PotentialDependency' }
     It 'marks optional file candidates separately' { Get-VbsUsageStatus $evt $task 1 | Should -Be 'PotentialDependency' }
     It 'does not treat an unverified provider as zero usage' { $evt.Provider='Unverified'; Get-VbsUsageStatus $evt $task | Should -Be 'Unknown' }
+    It 'recognizes observed events even when provider enumeration fails' {
+        $evt.ObservedEvents=2
+        $evt.Provider=Get-VbsProviderState -Provider 'Unverified' -ObservedEvents 2
+        $evt.Provider | Should -Be 'ObservedInLog'
+        Get-VbsUsageStatus $evt $task | Should -Be 'Detected'
+        Get-VbsCoverage $evt $task $cap | Should -Be 'AvailableWithinScope'
+        $evt.History='ShortHistory'
+        Get-VbsCoverage $evt $task $cap | Should -Be 'Limited'
+    }
+    It 'does not infer provider availability from an empty query' {
+        Get-VbsProviderState -Provider 'Unverified' -ObservedEvents 0 | Should -Be 'Unverified'
+        Get-VbsProviderState -Provider 'Registered' -ObservedEvents 2 | Should -Be 'Registered'
+    }
+    It 'extracts unnamed event payload fields and preserves inner quotes' {
+        [xml]$xml = '<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData><Data>Example warning.</Data><Data>ProcessName = "wscript.exe"</Data><Data>ProcessTree = "wscript.exe;explorer.exe"</Data><Data>CallStack = "vbscript.dll+0x100"</Data><Data>ProcessTreeEnhanced = "wscript.exe("example.vbs");explorer.exe"</Data></EventData></Event>'
+        $p=Get-VbsEventPayload -Xml $xml
+        $p.Fields.ProcessName | Should -Be 'wscript.exe'
+        $p.Fields.ProcessTree | Should -Be 'wscript.exe;explorer.exe'
+        $p.Fields.CallStack | Should -Be 'vbscript.dll+0x100'
+        $p.Fields.ProcessTreeEnhanced | Should -Be 'wscript.exe("example.vbs");explorer.exe'
+        $p.WarningText | Should -Be 'Example warning.'
+    }
+    It 'extracts named fields and prefers them over text fallback' {
+        [xml]$xml='<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event"><EventData><Data Name="ProcessName">cscript.exe</Data><Data>ProcessName = "other.exe"</Data><Data Name="CallStack">example.dll</Data></EventData></Event>'
+        $p=Get-VbsEventPayload -Xml $xml
+        $p.Fields.ProcessName | Should -Be 'cscript.exe'
+        $p.Fields.CallStack | Should -Be 'example.dll'
+    }
     It 'does not treat a failed query as zero usage' { $evt.Query='Failed'; $evt.ObservedEvents=$null; Get-VbsUsageStatus $evt $task | Should -Be 'Unknown' }
     It 'reports short log history' { $evt.History='ShortHistory'; Get-VbsUsageStatus $evt $task | Should -Be 'Unknown' }
     It 'reports failed or partial task collection' { $task.Coverage='FailedOrPartial'; Get-VbsUsageStatus $evt $task | Should -Be 'Unknown' }
