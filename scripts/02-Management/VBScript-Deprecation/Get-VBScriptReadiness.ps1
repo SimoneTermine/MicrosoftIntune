@@ -1,118 +1,179 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Collects potential VBScript dependencies and native deprecation warnings.
+  Local Windows client VBScript assessment. No system configuration changes.
 .DESCRIPTION
-  Read-only assessment. No output is proof that no dependency exists.
-  Paths and event messages can contain personal or confidential information.
-.EXAMPLE
-  .\Get-VBScriptReadiness.ps1 -ScanPath 'C:\Scripts','C:\ProgramData\Company' -Days 30 -OutFile 'C:\Temp\VBScript-readiness.json'
+  By default exports counts and collection indicators, not paths, hostnames or event messages.
+  IncludeSensitiveDetails is for authorized local analysis only. Never deploy that option through Intune.
+  ObservedEvents is bounded by MaxEvents; no observed events is not a compatibility verdict.
 #>
 [CmdletBinding()]
 param(
     [string[]]$ScanPath = @(),
     [ValidateRange(1,365)][int]$Days = 30,
-    [ValidateRange(1,1000)][int]$MaxEvents = 100,
+    [ValidateRange(1,10000)][int]$MaxEvents = 1000,
     [ValidateRange(1,50000)][int]$MaxFileMatches = 2000,
-    [string]$OutFile
+    [string]$OutFile,
+    [switch]$IncludeSensitiveDetails
 )
 $ErrorActionPreference = 'Stop'
-if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
-
-$errorsFound = [System.Collections.Generic.List[string]]::new()
-$files = [System.Collections.Generic.List[object]]::new()
-$tasks = [System.Collections.Generic.List[object]]::new()
-$events = [System.Collections.Generic.List[object]]::new()
-$capability = @()
-try {
-    $capability = @(Get-WindowsCapability -Online -Name 'VBSCRIPT*' -ErrorAction Stop |
-        Select-Object Name, State)
-} catch { $errorsFound.Add("Capability query: $($_.Exception.Message)") }
-
-# Only scan explicitly supplied locations. Do not sweep entire OS drives by default.
-foreach ($path in $ScanPath) {
-    if (-not (Test-Path -LiteralPath $path -PathType Container)) {
-        $errorsFound.Add("Scan location missing: $path")
-        continue
-    }
+# Shared read-only functions; embedded so each Intune detection script is standalone.
+function Get-VbsCapabilityEvidence {
     try {
-        Get-ChildItem -LiteralPath $path -File -Recurse -Force -ErrorAction SilentlyContinue |
-            Where-Object { $_.Extension -in @('.vbs', '.vbe', '.wsf', '.hta') } |
-            Select-Object -First ([Math]::Max(0, $MaxFileMatches - $files.Count)) |
-            ForEach-Object {
-                $files.Add([pscustomobject]@{
-                    Path = $_.FullName
-                    Extension = $_.Extension
-                    LengthBytes = $_.Length
+        $items = @(Get-WindowsCapability -Online -Name 'VBSCRIPT*' -ErrorAction Stop)
+        $state = if ($items.Count -eq 0) { 'NotFound' }
+            elseif ($items.Count -ne 1) { 'Ambiguous' }
+            else {
+                switch ([string]$items[0].State) {
+                    'Installed' { 'Installed' }
+                    'NotPresent' { 'NotPresent' }
+                    'Removed' { 'Removed' }
+                    'Staged' { 'Staged' }
+                    'InstallPending' { 'InstallPending' }
+                    'UninstallPending' { 'UninstallPending' }
+                    default { 'OtherState' }
+                }
+            }
+        [pscustomobject]@{ State = $state; Coverage = 'Queried' }
+    } catch { [pscustomobject]@{ State = 'QueryFailed'; Coverage = 'Failed' } }
+}
+function Test-VbsNoEventsError($Record) {
+    return ($Record.FullyQualifiedErrorId -like 'NoMatchingEventsFound*')
+}
+function Get-VbsEventEvidence {
+    param([int]$Days, [int]$MaxEvents, [switch]$IncludeSensitiveDetails)
+    $start = (Get-Date).AddDays(-$Days)
+    $history = 'Unknown'; $oldest = $null; $provider = 'Unverified'
+    $query = 'OK'; $truncated = $false; $count = 0
+    $detail = [System.Collections.Generic.List[object]]::new()
+    try {
+        $log = Get-WinEvent -ListLog Application -ErrorAction Stop
+        if (-not $log.IsEnabled) { $history = 'Disabled' }
+        else {
+            try {
+                $first = Get-WinEvent -LogName Application -Oldest -MaxEvents 1 -ErrorAction Stop
+                $oldest = $first.TimeCreated
+                if ($null -ne $oldest) {
+                    if ($oldest -le $start) { $history = 'WindowAvailable' } else { $history = 'ShortHistory' }
+                }
+            } catch { if (Test-VbsNoEventsError $_) { $history = 'Empty' } }
+        }
+    } catch { $history = 'Unknown' }
+    try {
+        $null = Get-WinEvent -ListProvider 'VBScriptDeprecationAlert' -ErrorAction Stop
+        $provider = 'Registered'
+    } catch { $provider = 'Unverified' }
+    try {
+        # XPath avoids dependence on provider metadata being registered for the query itself.
+        $ms = [long]$Days * 86400000
+        $xpath = "*[System[Provider[@Name='VBScriptDeprecationAlert'] and EventID=4096 and TimeCreated[timediff(@SystemTime) <= $ms]]]"
+        $records = @(Get-WinEvent -LogName Application -FilterXPath $xpath -MaxEvents ($MaxEvents + 1) -ErrorAction Stop)
+        $truncated = $records.Count -gt $MaxEvents
+        $count = [Math]::Min($MaxEvents, $records.Count)
+        if ($IncludeSensitiveDetails) {
+            foreach ($record in ($records | Select-Object -First $MaxEvents)) {
+                $fields = @{}
+                try {
+                    [xml]$xml = $record.ToXml()
+                    foreach ($node in @($xml.Event.EventData.Data)) {
+                        if ($node -is [System.Xml.XmlElement]) {
+                            $key = $node.GetAttribute('Name')
+                            if ($key -in @('ProcessName','ProcessTreeEnhanced','CallStack')) { $fields[$key] = $node.InnerText }
+                        }
+                    }
+                } catch { }
+                # Local opt-in only: formatted message is a fallback if named data is missing.
+                $message = $null
+                if ($fields.Count -lt 3) { try { $message = $record.Message } catch {} }
+                $detail.Add([pscustomobject]@{
+                    TimeCreated = $record.TimeCreated; RecordId = $record.RecordId
+                    ProcessName = $fields['ProcessName']; ProcessTreeEnhanced = $fields['ProcessTreeEnhanced']
+                    CallStack = $fields['CallStack']; MessageFallback = $message
                 })
             }
-        if ($files.Count -ge $MaxFileMatches) {
-            $errorsFound.Add("File limit ($MaxFileMatches) reached; results incomplete.")
-            break
         }
-    } catch { $errorsFound.Add("Scanning $path : $($_.Exception.Message)") }
+    } catch { if (-not (Test-VbsNoEventsError $_)) { $query = 'Failed'; $count = $null } }
+    [pscustomobject]@{
+        Query = $query; Provider = $provider; History = $history; Truncated = $truncated
+        RequestedDays = $Days; OldestApplicationEvent = $oldest; ObservedEvents = $count
+        MaxEvents = $MaxEvents; Details = $detail.ToArray()
+    }
 }
-
-try {
-    foreach ($task in (Get-ScheduledTask -ErrorAction Stop)) {
-        foreach ($action in @($task.Actions)) {
-            $command = "$( $action.Execute ) $( $action.Arguments )"
-            if ($command -match '(?i)(?:\b(?:wscript|cscript)(?:\.exe)?\b|\.(?:vbs|vbe|wsf)\b)') {
-                $tasks.Add([pscustomobject]@{
-                    TaskPath = $task.TaskPath
-                    TaskName = $task.TaskName
-                    Execute = $action.Execute
-                    Arguments = $action.Arguments
-                })
+function Get-VbsTaskEvidence {
+    param([switch]$IncludeSensitiveDetails)
+    $count = 0; $coverage = 'OK'; $details = [System.Collections.Generic.List[object]]::new()
+    try {
+        foreach ($task in (Get-ScheduledTask -ErrorAction Stop)) {
+            foreach ($action in @($task.Actions)) {
+                $command = "$($action.Execute) $($action.Arguments)"
+                if ($command -match '(?i)(?:\b(?:wscript|cscript|mshta)(?:\.exe)?\b|\.(?:vbs|vbe|wsf|hta)\b)') {
+                    $count++
+                    if ($IncludeSensitiveDetails) {
+                        $details.Add([pscustomobject]@{ TaskPath=$task.TaskPath; TaskName=$task.TaskName; Execute=$action.Execute; Arguments=$action.Arguments })
+                    }
+                }
             }
         }
-    }
-} catch { $errorsFound.Add("Scheduled tasks: $($_.Exception.Message)") }
+    } catch { $coverage = 'FailedOrPartial' }
+    [pscustomobject]@{ CandidateActions=$count; Coverage=$coverage; Details=$details.ToArray() }
+}
+function Get-VbsUsageStatus {
+    param($Events, $Tasks, [int]$FileCandidates=0)
+    if ($null -ne $Events.ObservedEvents -and $Events.ObservedEvents -gt 0) { return 'Detected' }
+    if ($Tasks.CandidateActions -gt 0 -or $FileCandidates -gt 0) { return 'PotentialDependency' }
+    if ($Events.Query -ne 'OK' -or $Events.Provider -ne 'Registered' -or $Events.History -ne 'WindowAvailable' -or $Events.Truncated -or $Tasks.Coverage -ne 'OK') { return 'Unknown' }
+    return 'NotObserved'
+}
+function Get-VbsCoverage {
+    param($Events, $Tasks, $Capability)
+    if ($Events.Query -ne 'OK' -or $Events.Provider -ne 'Registered' -or $Events.History -ne 'WindowAvailable' -or $Events.Truncated -or $Tasks.Coverage -ne 'OK' -or $Capability.State -notin @('Installed','NotPresent')) { return 'Limited' }
+    return 'AvailableWithinScope'
+}
 
-# Microsoft documents this event in Windows 11 24H2 and later.
-try {
-    $filter = @{
-        LogName = 'Application'
-        ProviderName = 'VBScriptDeprecationAlert'
-        Id = 4096
-        StartTime = (Get-Date).AddDays(-$Days)
+function Get-VbsFileEvidence {
+    param([string[]]$Paths,[int]$Limit,[switch]$IncludeSensitiveDetails)
+    $matchCount = 0; $truncated = $false; $failureCount = 0; $missing = 0
+    $details = [System.Collections.Generic.List[object]]::new()
+    foreach ($path in $Paths) {
+        try {
+            if (-not (Test-Path -LiteralPath $path -PathType Container -ErrorAction Stop)) { $missing++; continue }
+            $scanErrors = @()
+            $remaining = $Limit - $matchCount + 1
+            $found = @(Get-ChildItem -LiteralPath $path -File -Recurse -Force -ErrorAction SilentlyContinue -ErrorVariable scanErrors |
+                Where-Object { $_.Extension -in @('.vbs','.vbe','.wsf','.hta') } | Select-Object -First $remaining)
+            $failureCount += @($scanErrors).Count
+            foreach ($file in $found) {
+                if ($matchCount -ge $Limit) { $truncated = $true; break }
+                $matchCount++
+                if ($IncludeSensitiveDetails) { $details.Add([pscustomobject]@{ Path=$file.FullName; Extension=$file.Extension; LengthBytes=$file.Length }) }
+            }
+            if ($truncated) { break }
+        } catch { $failureCount++ }
     }
-    $raw = @(Get-WinEvent -FilterHashtable $filter -MaxEvents $MaxEvents -ErrorAction Stop)
-    foreach ($event in $raw) {
-        $events.Add([pscustomobject]@{
-            TimeCreated = $event.TimeCreated.ToString('o')
-            Provider = $event.ProviderName
-            Id = $event.Id
-            Message = $event.Message
-        })
-    }
-} catch {
-    # Get-WinEvent throws when no matching events exist: that's not a scan failure.
-    if ($_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound' -and $_.Exception.Message -notmatch 'No events were found') {
-        $errorsFound.Add("Event log query: $($_.Exception.Message)")
-    }
+    $coverage = if ($Paths.Count -eq 0) { 'NotRequested' } elseif ($truncated -or $failureCount -gt 0 -or $missing -gt 0) { 'Partial' } else { 'OK' }
+    [pscustomobject]@{ CandidateFiles=$matchCount; Coverage=$coverage; Truncated=$truncated; ErrorCount=$failureCount; MissingPathCount=$missing; RequestedPaths=$Paths.Count; Details=$details.ToArray() }
 }
-$result = [pscustomobject]@{
-    ComputerName = $env:COMPUTERNAME
-    CollectedAtUtc = (Get-Date).ToUniversalTime().ToString('o')
-    Capabilities = @($capability)
-    ObservedVBScriptWarnings = @($events)
-    ScheduledTaskCandidates = @($tasks)
-    FileCandidates = @($files)
-    Summary = [pscustomobject]@{
-        WarningCount = $events.Count
-        TaskCandidateCount = $tasks.Count
-        FileCandidateCount = $files.Count
-        Completeness = if ($errorsFound.Count) { 'Partial' } else { 'LimitedByDesign' }
-    }
-    Notes = 'Candidates are not proof of execution. Absence of warnings is not proof of safety. Assess applications and GPO/scripts separately.'
-    Warnings = @($errorsFound)
+if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
+$cap = Get-VbsCapabilityEvidence
+$evt = Get-VbsEventEvidence -Days $Days -MaxEvents $MaxEvents -IncludeSensitiveDetails:$IncludeSensitiveDetails
+$task = Get-VbsTaskEvidence -IncludeSensitiveDetails:$IncludeSensitiveDetails
+$file = Get-VbsFileEvidence -Paths $ScanPath -Limit $MaxFileMatches -IncludeSensitiveDetails:$IncludeSensitiveDetails
+$status = Get-VbsUsageStatus -Events $evt -Tasks $task -FileCandidates $file.CandidateFiles
+if ($status -eq 'NotObserved' -and $cap.State -notin @('Installed','NotPresent')) { $status = 'Unknown' }
+if ($status -eq 'NotObserved' -and $file.Coverage -eq 'Partial') { $status = 'Unknown' }
+$coverage = Get-VbsCoverage -Events $evt -Tasks $task -Capability $cap
+if ($file.Coverage -eq 'Partial') { $coverage = 'Limited' }
+$result = [ordered]@{
+    SchemaVersion='2.0'; CollectedAtUtc=(Get-Date).ToUniversalTime().ToString('o')
+    SensitiveDetailsIncluded=[bool]$IncludeSensitiveDetails
+    Capability=$cap; UsageStatus=$status; Coverage=$coverage
+    EventEvidence=$evt; ScheduledTaskEvidence=$task; FileEvidence=$file
+    Notes='Counts are bounded, task actions and file matches are candidates. No observation is not proof of compatibility. Log history is an estimate, not proof of continuous logging.'
 }
-$json = $result | ConvertTo-Json -Depth 7
+$json = $result | ConvertTo-Json -Depth 9
 if ($OutFile) {
     $full = [System.IO.Path]::GetFullPath($OutFile)
-    $parent = Split-Path -Parent $full
-    if (-not (Test-Path -LiteralPath $parent -PathType Container)) { throw "Output directory does not exist: $parent" }
-    [System.IO.File]::WriteAllText($full, $json, [System.Text.UTF8Encoding]::new($false))
+    if (-not (Test-Path -LiteralPath (Split-Path -Parent $full) -PathType Container)) { throw 'Output directory does not exist.' }
+    [System.IO.File]::WriteAllText($full,$json,[System.Text.UTF8Encoding]::new($false))
 }
 $json
