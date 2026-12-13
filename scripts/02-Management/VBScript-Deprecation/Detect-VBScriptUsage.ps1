@@ -33,6 +33,11 @@ function Get-VbsCapabilityEvidence {
 function Test-VbsNoEventsError($Record) {
     return ($Record.FullyQualifiedErrorId -like 'NoMatchingEventsFound*')
 }
+function Get-VbsProviderState {
+    param([string]$Provider, [int]$ObservedEvents)
+    if ($Provider -eq 'Unverified' -and $ObservedEvents -gt 0) { return 'ObservedInLog' }
+    return $Provider
+}
 function Get-VbsEventEvidence {
     param([int]$Days, [int]$MaxEvents)
     $start = (Get-Date).AddDays(-$Days)
@@ -62,6 +67,7 @@ function Get-VbsEventEvidence {
         $records = @(Get-WinEvent -LogName Application -FilterXPath $xpath -MaxEvents ($MaxEvents + 1) -ErrorAction Stop)
         $truncated = $records.Count -gt $MaxEvents
         $count = [Math]::Min($MaxEvents, $records.Count)
+        $provider = Get-VbsProviderState -Provider $provider -ObservedEvents $count
 
     } catch { if (-not (Test-VbsNoEventsError $_)) { $query = 'Failed'; $count = $null } }
     [pscustomobject]@{
@@ -89,12 +95,12 @@ function Get-VbsUsageStatus {
     param($Events, $Tasks, [int]$FileCandidates=0)
     if ($null -ne $Events.ObservedEvents -and $Events.ObservedEvents -gt 0) { return 'Detected' }
     if ($Tasks.CandidateActions -gt 0 -or $FileCandidates -gt 0) { return 'PotentialDependency' }
-    if ($Events.Query -ne 'OK' -or $Events.Provider -ne 'Registered' -or $Events.History -ne 'WindowAvailable' -or $Events.Truncated -or $Tasks.Coverage -ne 'OK') { return 'Unknown' }
+    if ($Events.Query -ne 'OK' -or $Events.Provider -notin @('Registered','ObservedInLog') -or $Events.History -ne 'WindowAvailable' -or $Events.Truncated -or $Tasks.Coverage -ne 'OK') { return 'Unknown' }
     return 'NotObserved'
 }
 function Get-VbsCoverage {
     param($Events, $Tasks, $Capability)
-    if ($Events.Query -ne 'OK' -or $Events.Provider -ne 'Registered' -or $Events.History -ne 'WindowAvailable' -or $Events.Truncated -or $Tasks.Coverage -ne 'OK' -or $Capability.State -notin @('Installed','NotPresent')) { return 'Limited' }
+    if ($Events.Query -ne 'OK' -or $Events.Provider -notin @('Registered','ObservedInLog') -or $Events.History -ne 'WindowAvailable' -or $Events.Truncated -or $Tasks.Coverage -ne 'OK' -or $Capability.State -notin @('Installed','NotPresent')) { return 'Limited' }
     return 'AvailableWithinScope'
 }
 
