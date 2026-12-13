@@ -6,11 +6,13 @@ BeforeAll {
     $files = @(Get-ChildItem -LiteralPath $base -Filter '*.ps1')
     $tokens = $null; $errors = $null
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($usage,[ref]$tokens,[ref]$errors)
+    if (@($errors).Count -gt 0) { throw ('Detection parser errors: ' + ($errors.Message -join '; ')) }
     foreach ($fn in $ast.FindAll({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst]},$false)) {
         . ([scriptblock]::Create($fn.Extent.Text))
     }
     $tokens = $null; $errors = $null
     $inventoryAst = [System.Management.Automation.Language.Parser]::ParseFile($inventory,[ref]$tokens,[ref]$errors)
+    if (@($errors).Count -gt 0) { throw ('Inventory parser errors: ' + ($errors.Message -join '; ')) }
     $payloadFn = $inventoryAst.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-VbsEventPayload'},$true)
     if ($null -eq $payloadFn) { throw 'Event payload parser not found.' }
     . ([scriptblock]::Create($payloadFn.Extent.Text))
