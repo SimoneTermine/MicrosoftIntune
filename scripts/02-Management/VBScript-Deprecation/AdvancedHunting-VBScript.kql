@@ -1,0 +1,6 @@
+// DLL loads observed by Defender for Endpoint; not proof of actual script execution.
+DeviceImageLoadEvents
+| where Timestamp >= ago(30d)
+| where FileName =~ "vbscript.dll"
+| summarize LoadEvents=count(), FirstSeen=min(Timestamp), LastSeen=max(Timestamp) by DeviceId, DeviceName, InitiatingProcessFileName
+| order by LoadEvents desc
