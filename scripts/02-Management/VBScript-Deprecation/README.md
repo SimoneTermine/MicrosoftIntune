@@ -1,4 +1,4 @@
-# VBScript deprecation readiness toolkit — revision 2 (lab candidate)
+# VBScript deprecation readiness toolkit — revision 2
 
 Independent Endpoint Ninja scripts for Windows 11 24H2 and later. No readiness certification; check target build and event availability. Requires elevated 64-bit Windows PowerShell 5.1 on a Windows client. No Graph or external modules. JSON schema 2.0 changes the original export; do not assume backward compatibility.
 
@@ -41,6 +41,55 @@ Review RestartNeeded, restart manually if needed, requery capability and repeat 
 
 ## Validation
 
-Revision 2 remains a lab candidate. The initial revision passed GitHub Actions (run 49133047322); on 13 December 2026, Windows 11 Enterprise 25H2 build 26200.10251 successfully ran VBScript and returned two matching native events via XPath despite provider enumeration failure and an empty formatted Message property. The local inventory returned Detected and one candidate file. The follow-up provider classification and unnamed XML payload parser require CI and repeat lab validation; Intune and DISM mutation tests are pending. Run the tests supplied at repo root `tests/VBScript-Deprecation.Tests.ps1` with Pester 5.9.1 on a Windows lab host; see [LAB-VALIDATION.md](LAB-VALIDATION.md). Tests are not a substitute for real provider, DISM and Intune runs. Prior GitHub README also marked its version as not validated on Windows.
+Validation completed on 13 December 2026 for the local inventory and detection-only Intune workflows described below. The toolkit is an assessment aid, not a certification of application compatibility or upgrade readiness.
+
+### Automated tests
+
+All 18 VBScript toolkit Pester tests passed on Windows PowerShell 5.1 with Pester 5.9.1 in [GitHub Actions run #8](https://github.com/SimoneTermine/MicrosoftIntune/actions/runs/49135791842). These tests cover script parsing, evidence classification, event payload parsing, privacy-related static checks and the presence of mutation safeguards. They do not execute actual DISM removal or restoration.
+
+### Local Windows assessment
+
+Lab environment: Windows 11 Enterprise 25H2, build 26200.10251, elevated 64-bit Windows PowerShell 5.1, with the VBScript Feature on Demand installed.
+
+| Check | Observed result |
+|---|---|
+| VBScript execution | Successful using cscript.exe and wscript.exe |
+| Native event collection | Two Application events (VBScriptDeprecationAlert, ID 4096) retrieved via XPath |
+| Provider enumeration | Provider not enumerable; Provider=ObservedInLog |
+| Formatted event message | Empty; XML EventData still available |
+| Standard JSON inventory | UsageStatus=Detected; Coverage=AvailableWithinScope; ObservedEvents=2; CandidateFiles=1 |
+| Detailed JSON inventory | ProcessName, ProcessTree, ProcessTreeEnhanced and CallStack extracted for both events |
+| Default output privacy | Detailed event payloads, paths and task arguments omitted from the standard report |
+| Local usage detection | UsageStatus=Detected; ObservedEvents=2; exit code 1 |
+
+### Microsoft Intune Remediations
+
+The standalone usage detection was deployed as a detection-only script package using SYSTEM and 64-bit PowerShell. Two results were observed on the same pilot device before and after executing a VBScript test:
+
+| Indicator | Before execution | After execution |
+|---|---|---|
+| UsageStatus | Unknown | Detected |
+| CapabilityState | Installed | Installed |
+| ObservedEvents | 0 | 1 |
+| Provider | Unverified | ObservedInLog |
+| History | ShortHistory | ShortHistory |
+| Coverage | Limited | Limited |
+| Detection status | With issues | With issues |
+| Remediation status | Not run | Not run |
+
+The positive event evidence was detected despite limited log history. The Intune status With issues is expected in both scenarios and does not by itself establish actual VBScript usage. No remediation script was attached.
+
+### Validation boundaries
+
+- Actual removal and restoration of the VBScript Feature on Demand using Remove-VBScriptCapability.ps1 and Restore-VBScriptCapability.ps1 have not been tested operationally. The scripts remain lab-only helpers; verify rollback and source availability before use.
+- The separate capability detection script has automated syntax coverage; its exit-code behavior was not independently exercised in the lab. The capability query was exercised by the local inventory and usage detection.
+- The supplied Advanced Hunting, Sysmon and WEF examples have not been validated against live telemetry or a configured collector in this lab. Intune CSV export was not part of this validation.
+- NotObserved and AvailableWithinScope do not establish absence of dependencies, uninterrupted logging or compatibility with a future Windows release. Validate representative application workflows and target builds before broad deployment.
+
+For additional tests, see [LAB-VALIDATION.md](LAB-VALIDATION.md) and run the suite at repository root:
+
+```powershell
+Invoke-Pester -Path 'tests/VBScript-Deprecation.Tests.ps1' -Output Detailed
+```
 
 Sources: [Windows message center](https://learn.microsoft.com/en-us/windows/release-health/windows-message-center), [timeline](https://techcommunity.microsoft.com/blog/windows-itpro-blog/vbscript-deprecation-timelines-and-next-steps/4148301), [detection methods](https://techcommunity.microsoft.com/blog/windows-itpro-blog/vbscript-deprecation-detection-strategies-for-windows/4414325), [Intune Remediations](https://learn.microsoft.com/en-us/intune/device-management/tools/deploy-remediations), [Features on Demand](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/features-on-demand-v2--capabilities?view=windows-11).
